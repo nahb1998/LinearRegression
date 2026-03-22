@@ -1,0 +1,216 @@
+# =========================
+# 1. SETUP
+# =========================
+import pandas as pd
+import numpy as np
+import statsmodels.api as sm
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+np.random.seed(42)
+
+# =========================
+# 2. LOAD + CLEAN DATA
+# =========================
+df = pd.read_csv("C:\\Users\\amand\\STA4222\\OECD_MH_DATA.csv.csv")
+
+# Keep relevant columns
+df = df[["REF_AREA", "TIME_PERIOD", "OBS_VALUE"]]
+
+# Rename columns
+df.columns = ["country", "year", "mortality"]
+
+# Convert to numeric
+df["year"] = pd.to_numeric(df["year"], errors="coerce")
+df["mortality"] = pd.to_numeric(df["mortality"], errors="coerce")
+
+# Drop missing values
+df = df.dropna()
+
+print("Cleaned Data Preview:")
+print(df.head())
+
+# =========================
+# 3. DEFINE STRATA (COUNTRY)
+# =========================
+strata = df["country"].unique()
+
+Nh = df["country"].value_counts().to_dict()
+N_total = len(df)
+
+Wh = {h: Nh[h] / N_total for h in strata}
+
+# =========================
+# 4. STRATIFIED SAMPLING
+# =========================
+n_total = 200
+sample_df = pd.DataFrame()
+
+for h in strata:
+    Nh_h = Nh[h]
+    nh = max(2, int(n_total * Nh_h / N_total))  # ensure at least 2 per stratum
+    
+    sample_h = df[df["country"] == h].sample(n=nh, random_state=42)
+    sample_df = pd.concat([sample_df, sample_h])
+
+print("\nSample size:", len(sample_df))
+
+# =========================
+# 5. REGRESSION WITHIN EACH STRATUM
+# =========================
+betas = {}
+means = {}
+
+for h in strata:
+    data_h = sample_df[sample_df["country"] == h]
+    
+    if len(data_h) < 2:
+        continue
+    
+    X = sm.add_constant(data_h["year"])
+    y = data_h["mortality"]
+    
+    model = sm.OLS(y, X).fit()
+    
+    betas[h] = model.params
+    
+    means[h] = {
+        "ybar_s": y.mean(),
+        "xbar_s": data_h["year"].mean(),
+        "xbar_U": df[df["country"] == h]["year"].mean()
+    }
+
+# =========================
+# 6. REGRESSION ESTIMATOR (PER STRATUM)
+# =========================
+mu_reg_h = {}
+
+for h in betas:
+    beta = betas[h]
+    
+    ybar_s = means[h]["ybar_s"]
+    xbar_s = means[h]["xbar_s"]
+    xbar_U = means[h]["xbar_U"]
+    
+    mu_reg_h[h] = ybar_s + (xbar_U - xbar_s) * beta["year"]
+
+# =========================
+# 7. OVERALL POPULATION MEAN
+# =========================
+mu_reg = sum(Wh[h] * mu_reg_h[h] for h in mu_reg_h)
+
+print("\nStratified Regression Mean:", mu_reg)
+
+# =========================
+# 8. POST-STRATIFICATION
+# =========================
+ybar_s_h = sample_df.groupby("country")["mortality"].mean()
+
+mu_ps = sum(Wh[h] * ybar_s_h[h] for h in ybar_s_h.index)
+
+print("Post-stratified Mean:", mu_ps)
+
+# =========================
+# 9. SIMPLE RANDOM SAMPLING
+# =========================
+srs_sample = df.sample(n=n_total, random_state=42)
+
+mu_srs = srs_sample["mortality"].mean()
+
+print("SRS Mean:", mu_srs)
+
+# =========================
+# 10. BOOTSTRAP (SE + CI)
+# =========================
+def bootstrap(df, strata, Nh, n_total, B=300):
+    estimates = []
+    
+    for _ in range(B):
+        sample_df = pd.DataFrame()
+        
+        for h in strata:
+            nh = max(2, int(n_total * Nh[h] / len(df)))
+            sample_h = df[df["country"] == h].sample(n=nh, replace=True)
+            sample_df = pd.concat([sample_df, sample_h])
+        
+        mu_h = {}
+        
+        for h in strata:
+            data_h = sample_df[sample_df["country"] == h]
+            
+            if len(data_h) < 2:
+                continue
+            
+            X = sm.add_constant(data_h["year"])
+            y = data_h["mortality"]
+            
+            model = sm.OLS(y, X).fit()
+            
+            ybar_s = y.mean()
+            xbar_s = data_h["year"].mean()
+            xbar_U = df[df["country"] == h]["year"].mean()
+            
+            mu_h[h] = ybar_s + (xbar_U - xbar_s) * model.params["year"]
+        
+        mu_total = sum((Nh[h]/len(df)) * mu_h[h] for h in mu_h)
+        estimates.append(mu_total)
+    
+    return np.array(estimates)
+
+boot = bootstrap(df, strata, Nh, n_total)
+
+se = np.std(boot)
+ci_lower = np.percentile(boot, 2.5)
+ci_upper = np.percentile(boot, 97.5)
+
+print("Standard Error:", se)
+print("95% Confidence Interval:", (ci_lower, ci_upper))
+
+sns.set_style("whitegrid")
+sns.set_context("talk")  # bigger fonts for presentation
+
+# =========================
+# 1. Boxplot: Mortality by Country
+# =========================
+plt.figure(figsize=(12,6))
+sns.set_palette("Set2")
+
+sns.boxplot(x="country", y="mortality", data=df)
+plt.title("Mortality Rate by Country", fontsize=18)
+plt.xlabel("Country", fontsize=14)
+plt.ylabel("Mortality Rate", fontsize=14)
+plt.xticks(rotation=45)
+plt.tight_layout()
+plt.savefig("mortality_boxplot.png", dpi=300)
+plt.show()
+
+# =========================
+# 2. Histogram: Overall Mortality Distribution
+# =========================
+plt.figure(figsize=(10,5))
+sns.histplot(df["mortality"], bins=20, kde=True, color="skyblue")
+
+plt.title("Distribution of Mortality Rates", fontsize=18)
+plt.xlabel("Mortality Rate", fontsize=14)
+plt.ylabel("Frequency", fontsize=14)
+plt.tight_layout()
+plt.savefig("mortality_histogram.png", dpi=300)
+plt.show()
+
+# =========================
+# 3. Histogram by Country (Top 5)
+# =========================
+plt.figure(figsize=(12,6))
+top_countries = df["country"].value_counts().index[:5]
+
+for country in top_countries:
+    subset = df[df["country"] == country]
+    sns.histplot(subset["mortality"], bins=15, kde=True, label=country, alpha=0.5)
+
+plt.title("Mortality Distribution by Country (Top 5)", fontsize=18)
+plt.xlabel("Mortality Rate", fontsize=14)
+plt.ylabel("Frequency", fontsize=14)
+plt.legend(title="Country")
+plt.tight_layout()
+plt.savefig("mortality_hist_by_country.png", dpi=300)
+plt.show()
